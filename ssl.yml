@@ -1,0 +1,78 @@
+---
+- name: Configure SSL for asifsanal.duckdns.org
+  hosts: all
+  become: yes
+
+  vars:
+    domain_name: "asifsanal.duckdns.org"
+    email: "asifsanal81@gmail.com"
+    web_root: "/home/asif/asifwebsite/public"
+
+  tasks:
+    # 1. Ensure Nginx is installed
+    - name: Ensure Nginx is installed
+      dnf:
+        name: nginx
+        state: present
+
+    # 2. Fix Permissions for /home path
+    - name: Allow Nginx to enter home directory
+      file:
+        path: /home/asif
+        mode: '0755'
+
+    # 3. Fix SELinux using command (replaces broken seboolean module)
+    - name: Set SELinux for home directory web access
+      command: setsebool -P httpd_enable_homedirs 1
+      ignore_errors: yes
+
+    # 4. Create Nginx config
+    - name: Create Nginx config with server_name
+      copy:
+        dest: /etc/nginx/conf.d/wordpress.conf
+        content: |
+          server {
+              listen 80;
+              server_name {{ domain_name }};
+              root {{ web_root }};
+              index index.php index.html;
+
+              location / {
+                  try_files $uri $uri/ /index.php?$args;
+              }
+
+              location ~ \.php$ {
+                  include fastcgi_params;
+                  fastcgi_pass unix:/run/php-fpm/www.sock;
+                  fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+              }
+          }
+
+    - name: Restart Nginx
+      service:
+        name: nginx
+        state: restarted
+
+    # 5. Generate SSL
+    - name: Generate SSL certificate
+      command: >
+        certbot --nginx
+        --non-interactive
+        --agree-tos
+        --email {{ email }}
+        -d {{ domain_name }}
+        --redirect
+      register: cert_output
+      ignore_errors: yes
+
+    - name: Debug Certbot output
+      debug:
+        var: cert_output.stdout_lines
+
+    # 6. Auto Renewal
+    - name: Setup auto-renew cron
+      cron:
+        name: "Certbot Auto Renewal"
+        job: "certbot renew --quiet"
+        minute: "0"
+        hour: "3"

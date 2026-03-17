@@ -1,0 +1,233 @@
+- name: Setup WordPress Server
+  hosts: web
+  become: yes
+
+  vars:
+    db_name: wordpressdb
+    db_user: wpuser
+    db_password: password123
+    domain: asifsanalcom.duckdns.org
+    web_root: /home/asif/asifwebsite/public
+    
+
+  tasks:
+
+    - name: Install packages
+      dnf:
+        name:
+          - nginx
+          - php
+          - php-fpm
+          - php-mysqlnd
+          - php-json
+          - php-gd
+          - php-mbstring
+          - php-xml
+          - mariadb-server
+          - wget
+          - unzip
+          - python3-pip
+        state: present
+
+    - name: Start services
+      service:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - nginx
+        - php-fpm
+        - mariadb
+
+    - name: Create web root
+      file:
+        path: "{{ web_root }}"
+        state: directory
+        owner: nginx
+        group: nginx
+        mode: '0755'
+
+    - name: Download WordPress
+      get_url:
+        url: https://wordpress.org/latest.tar.gz
+        dest: /tmp/wordpress.tar.gz
+
+    - name: Extract WordPress
+      unarchive:
+        src: /tmp/wordpress.tar.gz
+        dest: "{{ web_root }}"
+        remote_src: yes
+        extra_opts: [--strip-components=1]
+
+     # ---------- SFTP & USER CONFIG ----------
+
+
+    - name: Enable SSH password authentication (main config)
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^PasswordAuthentication'
+        line: 'PasswordAuthentication yes'
+        create: yes
+
+    - name: Fix cloud-init SSH config (override file)
+      lineinfile:
+        path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+        regexp: '^PasswordAuthentication'
+        line: 'PasswordAuthentication yes'
+        create: yes
+
+    - name: Ensure SFTP subsystem
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^Subsystem sftp'
+        line: 'Subsystem sftp internal-sftp'
+
+  handlers:     
+    - name: Restart SSH service
+      service:
+        name: sshd
+        state: restarted
+
+          #domainsetup
+    
+
+
+
+
+   
+
+    - name: Create wp-config.php
+      copy:
+        dest: "{{ web_root }}/wp-config.php"
+        owner: nginx
+        group: nginx
+        mode: '0644'
+        content: |
+          <?php
+          define( 'DB_NAME', '{{ db_name }}' );
+          define( 'DB_USER', '{{ db_user }}' );
+          define( 'DB_PASSWORD', '{{ db_password }}' );
+          define( 'DB_CHARSET', 'utf8mb4' );
+          define( 'DB_COLLATE', '' );
+
+          define( 'AUTH_KEY',         '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'SECURE_AUTH_KEY',  '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'LOGGED_IN_KEY',    '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'NONCE_KEY',        '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'AUTH_SALT',        '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'SECURE_AUTH_SALT', '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'LOGGED_IN_SALT',   '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+          define( 'NONCE_SALT',       '{{ lookup("password", "/dev/null length=64 chars=ascii_letters") }}' );
+
+          $table_prefix = 'wp_';
+          define( 'WP_DEBUG', false );
+
+          if ( ! defined( 'ABSPATH' ) ) {
+            define( 'ABSPATH', __DIR__ . '/' );
+          }
+
+          require_once ABSPATH . 'wp-settings.php';
+
+
+    - name: Set permissions for web root
+      file:
+        path: "{{ web_root }}"
+        owner: nginx
+        group: nginx
+        recurse: yes
+
+    - name: Fix home directory permissions
+      file:
+        path: /home/asif
+        mode: '0755'
+
+    - name: Fix website directory permissions
+      file:
+        path: /home/asif/asifwebsite
+        mode: '0755'
+        recurse: yes
+
+    - name: Install PyMySQL
+      pip:
+        name: PyMySQL
+
+    - name: Create database
+      community.mysql.mysql_db:
+        name: "{{ db_name }}"
+        state: present
+        login_unix_socket: /var/lib/mysql/mysql.sock
+
+    - name: Create DB user
+      community.mysql.mysql_user:
+        name: "{{ db_user }}"
+        password: "{{ db_password }}"
+        priv: "{{ db_name }}.*:ALL"
+        host: localhost
+        state: present
+        login_unix_socket: /var/lib/mysql/mysql.sock
+
+    - name: Install phpMyAdmin
+      get_url:
+        url: https://www.phpmyadmin.net/downloads/phpMyAdmin-latest-all-languages.tar.gz
+        dest: /tmp/phpmyadmin.tar.gz
+
+    - name: Extract phpMyAdmin
+      unarchive:
+        src: /tmp/phpmyadmin.tar.gz
+        dest: "{{ web_root }}"
+        remote_src: yes
+
+    - name: Find phpMyAdmin directory
+      find:
+        paths: "{{ web_root }}"
+        patterns: "phpMyAdmin-*"
+        file_type: directory
+      register: pma_dir
+
+    - name: Remove existing phpmyadmin folder
+      file:
+        path: "{{ web_root }}/phpmyadmin"
+        state: absent
+
+    - name: Rename phpMyAdmin folder
+      command: mv "{{ pma_dir.files[0].path }}" "{{ web_root }}/phpmyadmin"
+      when: pma_dir.matched > 0
+
+    - name: Configure Nginx
+      copy:
+        dest: /etc/nginx/conf.d/asifwebsite.conf
+        content: |
+          server {
+              listen 80;
+              server_name {{ domain }};
+
+              root {{ web_root }};
+              index index.php index.html;
+
+              location / {
+                  try_files $uri $uri/ /index.php?$args;
+              }
+
+              location ~ \.php$ {
+                  fastcgi_pass unix:/run/php-fpm/www.sock;
+                  include fastcgi_params;
+                  fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+              }
+
+              location /phpmyadmin {
+                  alias {{ web_root }}/phpmyadmin/;
+                  index index.php;
+              }
+
+              location ~ ^/phpmyadmin/(.+\.php)$ {
+                  alias {{ web_root }}/phpmyadmin/$1;
+                  fastcgi_pass unix:/run/php-fpm/www.sock;
+                  include fastcgi_params;
+                  fastcgi_param SCRIPT_FILENAME $request_filename;
+              }
+          }
+
+    - name: Restart Nginx
+      service:
+        name: nginx
+        state: restarted
